@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 // Database 数据库连接结构体
@@ -185,6 +185,133 @@ func (d *Database) BeginWithRetry() (*sql.Tx, error) {
 // GetTableName 获取源表名（用于读取数据）
 func (d *Database) GetTableName() string {
 	return fmt.Sprintf("\"%s%d\"", d.Config.Tables.SourceTablePrefix, d.Config.Game.ID)
+}
+
+// GetOutputTableName 获取结果表名（GameResults_{gameId}）
+func (d *Database) GetOutputTableName() string {
+	return fmt.Sprintf("\"%s%d\"", d.Config.Tables.OutputTablePrefix, d.Config.Game.ID)
+}
+
+// GetGDByIDs 按源表 id 批量读取 gd（用于导出前回填 detail）
+func (d *Database) GetGDByIDs(ids []int) (map[int]JsonData, error) {
+	result := make(map[int]JsonData)
+	if len(ids) == 0 {
+		return result, nil
+	}
+
+	uniq := make([]int, 0, len(ids))
+	seen := make(map[int]struct{}, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniq = append(uniq, id)
+	}
+
+	tableName := d.GetTableName()
+	const batchSize = 1000
+	for i := 0; i < len(uniq); i += batchSize {
+		end := i + batchSize
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		chunk := uniq[i:end]
+		query := fmt.Sprintf(`SELECT id, gd FROM %s WHERE id = ANY($1)`, tableName)
+		rows, err := d.DB.Query(query, pq.Array(chunk))
+		if err != nil {
+			return nil, fmt.Errorf("批量查询 gd 失败: %w", err)
+		}
+		for rows.Next() {
+			var id int
+			var gd JsonData
+			if err := rows.Scan(&id, &gd); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("扫描 gd 失败: %w", err)
+			}
+			if gd.Data == nil {
+				gd.Data = []interface{}{}
+			}
+			result[id] = gd
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return result, nil
+}
+
+// FillDetailFromSource 用源表 gd 回填结果表 detail；rtpLevels 为空则回填全部档位。
+// 按结果表主键 id 分批更新，避免一次锁住/写入几十万、几百万行。
+func (d *Database) FillDetailFromSource(rtpLevels []float64, batchSize int, onBatch func(batchNo int, updated, scanned, lastID, totalUpdated int64)) (int64, error) {
+	if batchSize <= 0 {
+		batchSize = 5000
+	}
+
+	sourceTable := d.GetTableName()
+	outputTable := d.GetOutputTableName()
+
+	var (
+		lastID       int64
+		totalUpdated int64
+		batchNo      int
+	)
+
+	for {
+		batchNo++
+		var updated, scanned, maxID int64
+
+		// keyset 分页：每次只取 id > lastID 的下一批，再 UPDATE JOIN 源表
+		// 注意：UPDATE 目标表别名不能出现在 FROM 的 JOIN ON 里，要用 batch.dataId 关联
+		query := fmt.Sprintf(`
+			WITH batch AS (
+				SELECT r.id, r."dataId"
+				FROM %s AS r
+				WHERE r.id > $1
+				  AND ($2::real[] IS NULL OR r."rtpLevel" = ANY($2))
+				ORDER BY r.id
+				LIMIT $3
+			),
+			upd AS (
+				UPDATE %s AS r
+				SET detail = COALESCE(s.gd, '[]'::jsonb)
+				FROM batch AS b
+				INNER JOIN %s AS s ON s.id = b."dataId"
+				WHERE r.id = b.id
+				RETURNING r.id
+			)
+			SELECT
+				(SELECT COUNT(*) FROM upd)::bigint AS updated,
+				(SELECT COUNT(*) FROM batch)::bigint AS scanned,
+				(SELECT COALESCE(MAX(id), 0) FROM batch)::bigint AS max_id
+		`, outputTable, outputTable, sourceTable)
+
+		var levelsArg interface{}
+		if len(rtpLevels) > 0 {
+			levelsArg = pq.Array(rtpLevels)
+		} else {
+			levelsArg = nil
+		}
+
+		err := d.DB.QueryRow(query, lastID, levelsArg, batchSize).Scan(&updated, &scanned, &maxID)
+		if err != nil {
+			return totalUpdated, fmt.Errorf("回填 detail 第 %d 批失败: %w", batchNo, err)
+		}
+		if scanned == 0 {
+			break
+		}
+
+		totalUpdated += updated
+		lastID = maxID
+		if onBatch != nil {
+			onBatch(batchNo, updated, scanned, lastID, totalUpdated)
+		}
+	}
+
+	return totalUpdated, nil
 }
 
 // GetWinData 获取所有中奖数据 (aw > 0 且 aw/tb <= 99)

@@ -488,7 +488,7 @@ func runRtpTest(db *Database, config *Config, rtpLevel float64, rtp float64, tes
 		data[i], data[j] = data[j], data[i]
 	})
 	var outputDir string = filepath.Join("output", fmt.Sprintf("%d", config.Game.ID))
-	if err := saveToJSON(data, config, rtpLevel, testNumber, outputDir); err != nil {
+	if err := saveToJSON(db, data, config, rtpLevel, testNumber, outputDir); err != nil {
 		return fmt.Errorf("保存CSV文件失败: %v", err)
 	}
 
@@ -843,7 +843,7 @@ func runRtpTest2(db *Database, config *Config, rtpLevel float64, rtp float64, te
 	})
 
 	var outputDir string = filepath.Join("output", fmt.Sprintf("%d", config.Game.ID))
-	if err := saveToJSON(data, config, rtpLevel, testNumber, outputDir); err != nil {
+	if err := saveToJSON(db, data, config, rtpLevel, testNumber, outputDir); err != nil {
 		return fmt.Errorf("保存JSON文件失败: %v", err)
 	}
 
@@ -857,7 +857,42 @@ func runRtpTest2(db *Database, config *Config, rtpLevel float64, rtp float64, te
 	return nil
 }
 
-func saveToJSON(data []GameResultData, config *Config, rtpLevel float64, testNumber int, outputDir string) error {
+// hydrateGDFromSource 在导出前按 id 从源表回填 gd（选数阶段可不带 gd，省内存）
+func hydrateGDFromSource(db *Database, data []GameResultData) error {
+	if db == nil || len(data) == 0 {
+		return nil
+	}
+	ids := make([]int, len(data))
+	for i, item := range data {
+		ids[i] = item.ID
+	}
+	gdMap, err := db.GetGDByIDs(ids)
+	if err != nil {
+		return err
+	}
+	missing := 0
+	for i := range data {
+		if gd, ok := gdMap[data[i].ID]; ok {
+			data[i].GD = gd
+			continue
+		}
+		missing++
+		data[i].GD = JsonData{Data: []interface{}{}}
+	}
+	if missing > 0 {
+		fmt.Printf("⚠️ 回填 gd：有 %d 条在源表找不到，已写空数组\n", missing)
+	} else {
+		fmt.Printf("✅ 已从源表回填 gd：%d 条（去重后 %d 个 id）\n", len(data), len(gdMap))
+	}
+	return nil
+}
+
+func saveToJSON(db *Database, data []GameResultData, config *Config, rtpLevel float64, testNumber int, outputDir string) error {
+	// 导出前从 GameResultData 回填真实 gd，保证 import 后 detail 有数据
+	if err := hydrateGDFromSource(db, data); err != nil {
+		return fmt.Errorf("回填 gd 失败: %w", err)
+	}
+
 	// 创建输出目录：按游戏ID分目录，例如 output/93
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
 		return fmt.Errorf("创建输出目录失败: %v", err)
@@ -920,6 +955,7 @@ func main() {
 	if len(os.Args) < 2 {
 		fmt.Println("使用方法:")
 		fmt.Println("  ./filteringData generate4                   # 生成RTP测试数据V4（RTP档位倍率分布策略）")
+		fmt.Println("  ./filteringData fill-detail [levels] [env] # 用源表 gd 回填结果表 detail（可指定档位）")
 		fmt.Println("  ./filteringData import                     # 导入output目录下的所有JSON文件到数据库")
 		fmt.Println("  ./filteringData import [fileLevelId]       # 只导入指定fileLevelId的JSON文件")
 		fmt.Println("  ./filteringData import-s3 <gameIds> [level] [env] # 从S3智能导入（自动检测normal和fb模式）")
@@ -968,6 +1004,12 @@ func main() {
 		runGenerateMode4()
 	case "generateFb":
 		runGenerateFbMode()
+	case "fill-detail":
+		// ./filteringData fill-detail
+		// ./filteringData fill-detail ht
+		// ./filteringData fill-detail 11
+		// ./filteringData fill-detail 11,12 ht
+		runFillDetailCommand()
 	case "import":
 		// 支持多环境导入：
 		// 1) ./filteringData import                      → 使用默认环境导入全部
@@ -1122,9 +1164,102 @@ func main() {
 		runUpdateGameHistoryCommand()
 	default:
 		fmt.Printf("未知命令: %s\n", command)
-		fmt.Println("支持的命令: generate4, import, importFb, import-s3, import-s3-normal, import-s3-fb, sp-stats, export, import-sql, import-s3-sql, fix-history")
+		fmt.Println("支持的命令: generate4, generateFb, fill-detail, import, importFb, import-s3, import-s3-normal, import-s3-fb, sp-stats, export, import-sql, import-s3-sql, fix-history")
 		os.Exit(1)
 	}
+}
+
+// parseRtpLevelsArg 解析档位参数，支持 "11" 或 "11,12,20"
+func parseRtpLevelsArg(arg string) ([]float64, error) {
+	parts := strings.Split(arg, ",")
+	levels := make([]float64, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		v, err := strconv.ParseFloat(p, 64)
+		if err != nil {
+			return nil, fmt.Errorf("无效档位: %s", p)
+		}
+		levels = append(levels, v)
+	}
+	if len(levels) == 0 {
+		return nil, fmt.Errorf("档位参数为空")
+	}
+	return levels, nil
+}
+
+// runFillDetailCommand 用 GameResultData.gd 回填 GameResults.detail，可指定档位
+func runFillDetailCommand() {
+	var (
+		env       string
+		rtpLevels []float64
+	)
+
+	switch len(os.Args) {
+	case 2:
+		// fill-detail
+	case 3:
+		arg := os.Args[2]
+		if IsEnv(arg) {
+			env = ResolveEnv(arg)
+		} else {
+			levels, err := parseRtpLevelsArg(arg)
+			if err != nil {
+				log.Fatalf("参数错误: %v\n用法: fill-detail [levels] [env]\n示例: fill-detail 11,12 ht", err)
+			}
+			rtpLevels = levels
+		}
+	case 4:
+		levels, err := parseRtpLevelsArg(os.Args[2])
+		if err != nil {
+			log.Fatalf("参数错误: %v\n用法: fill-detail [levels] [env]\n示例: fill-detail 11,12 ht", err)
+		}
+		if !IsEnv(os.Args[3]) {
+			log.Fatalf("参数错误: 无法识别环境 '%s'\n环境代码: local/l, hk-test/ht, br-test/bt, br-prod/bp, us-prod/up, hk-prod/hp", os.Args[3])
+		}
+		rtpLevels = levels
+		env = ResolveEnv(os.Args[3])
+	default:
+		log.Fatalf("参数过多\n用法: fill-detail [levels] [env]\n示例:\n  fill-detail\n  fill-detail ht\n  fill-detail 11\n  fill-detail 11,12 ht")
+	}
+
+	config, err := LoadConfig("config.yaml")
+	if err != nil {
+		log.Fatalf("加载配置文件失败: %v", err)
+	}
+
+	db, err := NewDatabase(config, env)
+	if err != nil {
+		log.Fatalf("数据库连接失败: %v", err)
+	}
+	defer db.Close()
+
+	levelDesc := "全部档位"
+	if len(rtpLevels) > 0 {
+		parts := make([]string, len(rtpLevels))
+		for i, lv := range rtpLevels {
+			parts[i] = strconv.FormatFloat(lv, 'f', -1, 64)
+		}
+		levelDesc = strings.Join(parts, ",")
+	}
+	envDesc := "default"
+	if env != "" {
+		envDesc = env
+	}
+	const batchSize = 5000
+	fmt.Printf("🔄 开始回填 detail：源表 %s → 结果表 %s | 档位=%s | 环境=%s | 批次=%d\n",
+		db.GetTableName(), db.GetOutputTableName(), levelDesc, envDesc, batchSize)
+
+	n, err := db.FillDetailFromSource(rtpLevels, batchSize, func(batchNo int, updated, scanned, lastID, totalUpdated int64) {
+		fmt.Printf("  批次 %d: 扫描 %d，更新 %d，累计更新 %d，lastID=%d\n",
+			batchNo, scanned, updated, totalUpdated, lastID)
+	})
+	if err != nil {
+		log.Fatalf("回填失败: %v", err)
+	}
+	fmt.Printf("✅ detail 回填完成，影响行数: %d\n", n)
 }
 
 // runGenerateMode 运行生成模式
@@ -2588,7 +2723,7 @@ func runRtpTestV4(db *Database, config *Config, rtpConfig *RtpMultiplierConfig, 
 
 	// 保存到JSON文件
 	var outputDir string = filepath.Join("output", fmt.Sprintf("%d", config.Game.ID))
-	if err := saveToJSON(adjustedData, config, rtpLevel, testNumber, outputDir); err != nil {
+	if err := saveToJSON(db, adjustedData, config, rtpLevel, testNumber, outputDir); err != nil {
 		return fmt.Errorf("保存JSON文件失败: %v", err)
 	}
 
@@ -3869,7 +4004,7 @@ func runRtpFbTest(db *Database, config *Config, rtpLevel float64, rtp float64, t
 	// 打乱输出顺序并写文件
 	rand.Shuffle(len(data), func(i, j int) { data[i], data[j] = data[j], data[i] })
 	outDir := filepath.Join("output", fmt.Sprintf("%d", config.Game.ID))
-	if err := saveToJSON(data, config, rtpLevel, testNumber, outDir); err != nil {
+	if err := saveToJSON(db, data, config, rtpLevel, testNumber, outDir); err != nil {
 		return fmt.Errorf("[FB] 保存JSON失败: %v", err)
 	}
 
